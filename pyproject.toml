@@ -5,33 +5,33 @@ build-backend = "flit_core.buildapi"
 
 [project]
 name = "aiidalab"
+description = "Implements core functions of AiiDAlab"
 dynamic = ['version']
 authors = [{name = 'The AiiDAlab team', email = 'aiidalab@materialcloud.org'}]
+license = 'MIT'
+license-files = ['LICENSE']
+readme = 'README.md'
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Framework :: AiiDA",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: Implementation :: CPython",
 ]
+
+requires-python = '>=3.12'
 dependencies = [
     "cachetools~=4.1",
-    "click>=7.0,<9",
+    "click>=8.1,<9",
     "click-spinner~=0.1",
     "dulwich~=0.22",
-    "packaging>=22.0",
+    "packaging>=26.0",
     "pip>=25.2",
     "requests~=2.27",
     "requests-cache~=1.0",
     "tabulate~=0.9",
-    "toml~=0.10",
     "traitlets~=5.0",
 ]
-description = "Implements core functions of AiiDAlab"
-license = {file = 'LICENSE'}
-readme = 'README.md'
-requires-python = '>=3.9'
 
 [project.scripts]
 aiidalab = "aiidalab.__main__:cli"
@@ -43,13 +43,13 @@ dev = [
     "pre-commit>=3.4",
     "pytest~=8.4.0",
     "pytest-cov~=7.0",
+    "inline-snapshot~=0.35.0",
     "ruamel.yaml~=0.16",
-    "mypy~=1.19.0",
-    "types-tabulate~=0.8",
+    "mypy~=2.4.0",
+    "types-tabulate~=0.9",
     "types-jsonschema~=3.2",
     "types-cachetools~=4.1",
     "types-requests~=2.27",
-    "types-toml~=0.10",
     "types-click-spinner~=0.1",
 ]
 registry = [
@@ -82,8 +82,9 @@ docs = [
 
 [project.urls]
 Documentation = 'https://aiidalab.readthedocs.io/en/latest/'
-Home = 'https://www.aiidalab.net/'
+Homepage = 'https://www.aiidalab.net/'
 Source = 'https://github.com/aiidalab/aiidalab'
+Issues = 'https://github.com/aiidalab/aiidalab/issues'
 
 [tool.flit.module]
 name = 'aiidalab'
@@ -108,7 +109,7 @@ module = "aiidalab.registry.*"
 disallow_any_generics = false
 
 [tool.bumpver]
-current_version = "v26.07.0"
+current_version = "v26.10.0"
 version_pattern = "v0Y.0M.PATCH[PYTAGNUM]"
 commit_message = "Bump version {old_version} -> {new_version}"
 commit = true
@@ -121,6 +122,11 @@ push = true
 [tool.ruff]
 line-length = 88
 show-fixes = true
+# TODO: Remove this once we fully drop support for 3.9 AiiDAlab image
+target-version = "py39"
+
+[tool.inline-snapshot]
+format-command="ruff format --stdin-filename {filename}"
 
 [tool.pytest.ini_options]
 addopts = '--strict-config --strict-markers -ra --durations-min=1 --durations=10'

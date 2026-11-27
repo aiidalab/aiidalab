@@ -24,7 +24,7 @@ from packaging.utils import NormalizedName, canonicalize_name
 from .config import AIIDALAB_REGISTRY
 from .environment import Environment
 from .fetch import fetch_from_url
-from .metadata import Metadata
+from .metadata import Metadata, MetadataDict
 
 if TYPE_CHECKING:
     from packaging.requirements import Requirement
@@ -65,7 +65,7 @@ def load_app_registry_index() -> Any:
         raise RuntimeError("Unable to load registry index") from error
 
 
-def load_app_registry_entry(app_id: str) -> Any:
+def load_app_registry_entry(app_id: str) -> Any | None:
     """Load registry entry for app with app_id."""
     try:
         return _session.get(f"{AIIDALAB_REGISTRY}/apps/{app_id}.json").json()
@@ -82,7 +82,7 @@ _ParseAppCallable = Callable[[str], dict[str, Any]]
 
 
 def parse_app_repo(
-    url: str, metadata_fallback: dict[str, Any] | None = None
+    url: str, metadata_fallback: MetadataDict | None = None
 ) -> dict[str, Any]:
     """Parse an app repo for metadata and other information.
 
@@ -101,9 +101,9 @@ def parse_app_repo(
     """
     with fetch_from_url(url) as repo:
         try:
-            metadata = asdict(Metadata.parse(repo))
-        except TypeError as error:
-            logger.debug(f"Failed to parse metadata for '{url}': {error}")
+            metadata = asdict(Metadata.from_path(repo))
+        except (ValueError, TypeError) as error:
+            logger.warning(f"Failed to parse metadata for '{url}': {error}")
             metadata = metadata_fallback  # type: ignore[assignment]
 
         return {
@@ -174,6 +174,11 @@ class Package:
 
     def fulfills(self, requirement: Requirement) -> bool:
         """Returns True if this entry fulfills the requirement."""
+        # Filter out requirements with environment markers that do not apply to current environment.
+        # For instance, if the requirement is for Python 3.9 (`package==1.0;python_version==3.9`)
+        # but we're running on Python 3.10, we report it as satisfied.
+        if requirement.marker and not requirement.marker.evaluate():
+            return True
         return self.canonical_name == canonicalize_name(requirement.name) and (
             self.version is None or self.version in requirement.specifier
         )
@@ -272,6 +277,14 @@ def this_or_only_subdir(path: Path) -> Path:
 def run_pip_install(*args: Any, python_bin: str) -> Any:
     return subprocess.Popen(
         [python_bin, "-m", "pip", "install", "--user", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+
+
+def run_pip_uninstall(*args: Any, python_bin: str) -> Any:
+    return subprocess.Popen(
+        [python_bin, "-m", "pip", "uninstall", "--yes", *args],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )

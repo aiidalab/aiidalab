@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import configparser
 import json
 import logging
 import shutil
@@ -290,11 +291,12 @@ def _find_version_to_install(
     python_bin: str,
     prereleases: bool,
 ) -> tuple[_AiidaLabApp, str | None]:
-    if app_requirement.url is not None:
+    url = app_requirement.url
+    if url is not None:
         try:
-            with fetch_from_url(app_requirement.url) as repo:
-                metadata = Metadata.parse(repo)
-        except InvalidGitRefError as e:
+            with fetch_from_url(url) as repo:
+                metadata = Metadata.from_path(repo)
+        except (InvalidGitRefError, ValueError, TypeError) as e:
             raise click.ClickException(str(e))
 
         registry_entry = {
@@ -635,15 +637,11 @@ def parse_app_repo(url: str) -> None:
 
         parse-app-repo git+https://github.com/aiidalab/aiidalab-hello-world.git@v1.0.0
     """
-    click.echo(f"Parsing {url} ...", err=True)
+    click.echo(f"Parsing '{url}'", err=True)
     try:
-        click.echo(json.dumps(_parse_app_repo(url)))
-    except (ValueError, TypeError) as error:
-        click.secho(
-            f"Failed to parse metadata from '{url}': {error!s}",
-            err=True,
-            fg="red",
-        )
+        click.echo(json.dumps(_parse_app_repo(url), indent=2))
+    except (ValueError, TypeError, RuntimeError, configparser.Error) as error:
+        raise click.ClickException(f"Failed to parse metadata from '{url}': {error!s}")
 
 
 @registry.command()

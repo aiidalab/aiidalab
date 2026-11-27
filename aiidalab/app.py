@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import configparser
 import io
 import logging
 import os
@@ -23,13 +24,21 @@ from urllib.parse import urldefrag, urlsplit, urlunsplit
 from uuid import uuid4
 
 import requests
+import tomllib
 import traitlets
 from dulwich.errors import NotGitRepository
+from packaging.version import InvalidVersion, Version
 
 from .environment import Environment
 from .git_util import GitManagedAppRepo as Repo
 from .git_util import git_clone
-from .metadata import Metadata
+from .metadata import (
+    Metadata,
+    MetadataDict,
+    _CitationType,
+    package_name_from_pyproject_toml,
+    package_name_from_setup_cfg,
+)
 from .utils import (
     FIND_INSTALLED_PACKAGES_CACHE,
     Package,
@@ -78,7 +87,7 @@ class AppRemoteUpdateStatus(Flag):
 
 @dataclass
 class _AiidaLabApp:
-    metadata: dict[str, Any]
+    metadata: MetadataDict
     name: str
     path: Path
     # TODO: It would be nicer to use parsed packaging.Version as a key instead of str
@@ -112,11 +121,11 @@ class _AiidaLabApp:
         try:
             return {
                 "name": path.stem,
-                "metadata": asdict(Metadata.parse(path)),
+                "metadata": asdict(Metadata.from_path(path)),
                 "releases": None,
             }
-        except (TypeError, ValueError):
-            logger.debug(f"Unable to parse metadata from '{path}'")
+        except (TypeError, ValueError) as e:
+            logger.warning(f"Unable to parse metadata from '{path}': {e}")
             return {
                 "name": path.stem,
                 "metadata": {"title": path.stem, "description": ""},
@@ -235,7 +244,7 @@ class _AiidaLabApp:
                     .get("environment", {})
                     .get("python_requirements", [])
                 )
-                if self._strict_dependencies_met(version_requirements, python_bin):
+                if self._core_dependencies_met(version_requirements, python_bin):
                     yield version
 
     def dirty(self) -> bool | None:
@@ -272,7 +281,11 @@ class _AiidaLabApp:
 
             # Check whether the locally installed version is the latest release.
             available_versions = list(self.available_versions(prereleases=prereleases))
-            if available_versions and installed_version != available_versions[0]:
+            if (
+                available_versions
+                and isinstance(installed_version, str)
+                and not self._versions_equal(installed_version, available_versions[0])
+            ):
                 return AppRemoteUpdateStatus.UPDATE_AVAILABLE
 
             # App must be up-to-date.
@@ -292,11 +305,75 @@ class _AiidaLabApp:
         self._move_to_trash()
         trash_path.rename(self.path)
 
-    def uninstall(self, move_to_trash: bool = True) -> None:
+    def uninstall(
+        self, move_to_trash: bool = True, python_bin: str | None = None
+    ) -> None:
+        if python_bin is None:
+            python_bin = sys.executable
+        # Uninstall the app python package first
+        # (this will not uninstall its dependencies!)
+        self._uninstall_python_package(python_bin)
+
         if move_to_trash:
             self._move_to_trash()
         else:
             shutil.rmtree(self.path)
+
+    def _get_python_pkg_name(self) -> str:
+        from packaging.utils import canonicalize_name
+
+        if not self._has_python_package():
+            return ""
+
+        pkg_name = ""
+
+        setup_cfg = self.path.joinpath("setup.cfg")
+        pyproject_toml = self.path.joinpath("pyproject.toml")
+        try:
+            if setup_cfg.is_file():
+                pkg_name = package_name_from_setup_cfg(setup_cfg.read_text())
+            elif pyproject_toml.is_file():
+                pkg_name = package_name_from_pyproject_toml(pyproject_toml.read_text())
+        except (configparser.Error, tomllib.TOMLDecodeError) as error:
+            logger.warning(
+                f"{self.name} app: Unable to determine package name, "
+                f"falling back to '{self.name}': {error}"
+            )
+
+        if not pkg_name:
+            pkg_name = str(self.name)
+
+        return canonicalize_name(pkg_name)
+
+    def _has_python_package(self) -> bool:
+        return (
+            self.path.joinpath("setup.py").is_file()
+            or self.path.joinpath("pyproject.toml").is_file()
+        )
+
+    def _uninstall_python_package(self, python_bin: str) -> None:
+        from packaging.utils import canonicalize_name
+
+        from .utils import run_pip_uninstall
+
+        if not self._has_python_package():
+            return
+
+        if canonicalize_name(self.name) == canonicalize_name("aiidalab-widgets-base"):
+            # We mustn't uninstall AWB package since other apps may depend on it!
+            logger.info("Keeping aiidalab-widgets-base python package installed")
+            return
+
+        pkg_name = self._get_python_pkg_name()
+
+        logger.info(f"Running 'pip uninstall {pkg_name}'")
+        process = run_pip_uninstall(pkg_name, python_bin=python_bin)
+        if process.stdout:
+            for line in io.TextIOWrapper(process.stdout, encoding="utf-8"):
+                logger.info(line.rstrip())
+        process.wait()
+        if process.returncode != 0:
+            logger.warning(f"pip failed to uninstall python package {pkg_name}")
 
     def find_matching_releases(
         self, specifier: SpecifierSet, prereleases: bool | None = None
@@ -311,10 +388,10 @@ class _AiidaLabApp:
         return sort_semantic(matching_releases, prereleases=True)
 
     @staticmethod
-    def _strict_dependencies_met(
+    def _core_dependencies_met(
         requirements: list[Requirement], python_bin: str | None
     ) -> bool:
-        """Check whether the given requirements are compatible with the core dependencies of a package."""
+        """Check whether requirements preserve the installed core packages."""
         from packaging.utils import canonicalize_name
 
         packages = find_installed_packages(python_bin)
@@ -332,12 +409,24 @@ class _AiidaLabApp:
                 return False
         return True
 
+    def core_dependencies_met(self, python_bin: str | None = None) -> bool:
+        """Return whether the local app requirements preserve core packages."""
+        if self.path.is_dir():
+            environment = Environment.scan(self.path)
+        else:
+            environment = Environment()
+        requirements = self.parse_python_requirements(environment.python_requirements)
+        return self._core_dependencies_met(requirements, python_bin)
+
     @staticmethod
     def _find_incompatibilities_python(
         requirements: list[Requirement], python_bin: str
     ) -> Generator[Requirement, None, None]:
         packages = find_installed_packages(python_bin)
         for requirement in requirements:
+            # Skip requirements whose environment marker does not apply.
+            if requirement.marker and not requirement.marker.evaluate():
+                continue
             pkg = get_package_by_name(packages, requirement.name)
             if pkg is None or not pkg.fulfills(requirement):
                 yield requirement
@@ -362,7 +451,7 @@ class _AiidaLabApp:
         if not self.is_registered() or self.is_detached():
             environment = asdict(Environment.scan(self.path))
         else:
-            environment = self.releases[version].get("environment", {})
+            environment = self._get_release(version).get("environment", {})
 
         for key, spec in environment.items():
             if key == "python_requirements":
@@ -407,6 +496,24 @@ class _AiidaLabApp:
             for name, requirement in unmatched_dependencies.items()
         ]
 
+    def _versions_equal(self, left: str | AppVersion, right: str | AppVersion) -> bool:
+        """Check if two versions are equal, considering PEP 440."""
+        if not isinstance(left, str) or not isinstance(right, str):
+            return left is right
+
+        try:
+            return Version(left) == Version(right)
+        except InvalidVersion:
+            return left == right
+
+    def _get_release(self, version: str) -> dict[str, Any]:
+        """Return the registry release matching the given PEP 440 version."""
+        for release_version, release in self.releases.items():
+            if self._versions_equal(release_version, version):
+                return release  # type: ignore[no-any-return]
+
+        raise KeyError(version)
+
     def _install_dependencies(self, python_bin: str, stdout: Any) -> None:
         """Try to install the app dependencies with pip (if specified)."""
 
@@ -432,26 +539,16 @@ class _AiidaLabApp:
             if process.returncode != 0:
                 logger.warning("Failed to restart verdi daemon.")
 
-        for path in (self.path.joinpath(".aiidalab"), self.path):
-            if path.exists():
-                try:
-                    if (
-                        path.joinpath("setup.py").is_file()
-                        or path.joinpath("pyproject.toml").is_file()
-                    ):
-                        _pip_install(str(path), stdout=stdout)
-                    elif path.joinpath("requirements.txt").is_file():
-                        _pip_install(
-                            f"--requirement={path.joinpath('requirements.txt')}",
-                            stdout=stdout,
-                        )
-                    else:
-                        logger.warning(
-                            f"Warning: App '{self.name}' does not declare any dependencies."
-                        )
-                    break
-                except CalledProcessError:
-                    raise RuntimeError("Failed to install dependencies.")
+        if self.path.exists():
+            try:
+                if self._has_python_package():
+                    _pip_install(str(self.path), stdout=stdout)
+                else:
+                    logger.warning(
+                        f"Warning: App '{self.name}' does not declare any dependencies."
+                    )
+            except CalledProcessError:
+                raise RuntimeError("Failed to install dependencies.")
 
     def _post_install_triggers(self) -> None:
         """Run a post_install script.
@@ -480,24 +577,7 @@ class _AiidaLabApp:
             return
 
         with tempfile.TemporaryDirectory() as tmp_dir, tarfile.open(path) as tar_file:
-
-            def is_within_directory(directory: str, target: str) -> bool:
-                abs_directory = os.path.abspath(directory)
-                abs_target = os.path.abspath(target)
-
-                prefix = os.path.commonprefix([abs_directory, abs_target])
-
-                return prefix == abs_directory
-
-            def safe_extract(tar: tarfile.TarFile, path: str) -> None:
-                for member in tar.getmembers():
-                    member_path = os.path.join(path, member.name)
-                    if not is_within_directory(path, member_path):
-                        raise Exception("Attempted Path Traversal in Tar File")  # noqa: TRY002
-
-                tar.extractall(path)
-
-            safe_extract(tar_file, path=tmp_dir)
+            tar_file.extractall(tmp_dir, filter="data")
             self._install_from_path(Path(tmp_dir))
 
     def _install_from_https(self, url: str) -> None:
@@ -538,7 +618,15 @@ class _AiidaLabApp:
         if isinstance(version, PEP508CompliantUrl):
             url = version
         else:
-            url = self.releases[version]["url"]
+            release = self._get_release(version)
+            requirements = self.parse_python_requirements(
+                release.get("environment", {}).get("python_requirements", [])
+            )
+            if not self._core_dependencies_met(requirements, python_bin):
+                raise ValueError(
+                    f"Version '{version}' is incompatible with core packages."
+                )
+            url = release["url"]
 
         trash_path = self._move_to_trash()
 
@@ -628,6 +716,7 @@ class AiidaLabApp(traitlets.HasTraits):
     busy = traitlets.Bool().tag(readonly=True)
     detached = traitlets.Bool(allow_none=True).tag(readonly=True)
     compatible = traitlets.Bool(allow_none=True).tag(readonly=True)
+    core_compatible = traitlets.Bool(allow_none=True).tag(readonly=True)
     compatibility_info = traitlets.Dict()
 
     def __init__(
@@ -748,7 +837,9 @@ class AiidaLabApp(traitlets.HasTraits):
         """Installing the app."""
         with self._show_busy():
             self._app.install(
-                version=version, stdout=stdout, prereleases=self.include_prereleases
+                version=version,
+                stdout=stdout or sys.stdout,
+                prereleases=self.include_prereleases,
             )
             FIND_INSTALLED_PACKAGES_CACHE.clear()
             self.refresh()
@@ -763,6 +854,22 @@ class AiidaLabApp(traitlets.HasTraits):
             # available version.
             version = self.install_app(version=None, stdout=stdout)
             return version
+
+    def reinstall_app(self, stdout: str | None = None) -> None:
+        """Reinstall dependencies and run the post-install hook in place."""
+        with self._show_busy():
+            if not self.is_installed():
+                raise RuntimeError(f"The app '{self.name}' is not installed.")
+            if not self._app.core_dependencies_met():
+                raise RuntimeError(
+                    "The app requirements are incompatible with the core packages."
+                )
+            try:
+                self._app._install_dependencies(sys.executable, stdout or sys.stdout)
+                self._app._post_install_triggers()
+            finally:
+                FIND_INSTALLED_PACKAGES_CACHE.clear()
+                self.refresh()
 
     def uninstall_app(self) -> None:
         """Uninstall application."""
@@ -782,18 +889,18 @@ class AiidaLabApp(traitlets.HasTraits):
     def _is_compatible(self, app_version: str) -> bool:
         """Determine whether the specified version is compatible."""
         try:
-            incompatibilities = dict(
+            incompatibilities = list(
                 self._app.find_incompatibilities(version=app_version)
             )
             self.compatibility_info = {
                 app_version: [
                     f"({eco_system}) {requirement}"
-                    for eco_system, requirement in incompatibilities.items()
+                    for eco_system, requirement in incompatibilities
                 ]
             }
-
             return not any(incompatibilities)
         except KeyError:
+            logger.warning(f"{self.name} compatibility could not be determined")
             return False  # compatibility indetermined for given version
 
     def _refresh_versions(self) -> None:
@@ -834,6 +941,10 @@ class AiidaLabApp(traitlets.HasTraits):
             self._refresh_dependencies_to_install()
             self.set_trait("compatible", self._is_compatible(self.installed_version))
             self.set_trait(
+                "core_compatible",
+                self._app.core_dependencies_met() if self.is_installed() else None,
+            )
+            self.set_trait(
                 "remote_update_status",
                 self._app.remote_update_status(prereleases=self.include_prereleases),
             )
@@ -848,41 +959,33 @@ class AiidaLabApp(traitlets.HasTraits):
 
     def refresh_async(self) -> None:
         """Asynchronized (non-blocking) refresh of the app state."""
-        refresh_thread = Thread(target=self.refresh)
+        refresh_thread = Thread(target=self.refresh, daemon=True)
         refresh_thread.start()
 
     @property
-    def metadata(self) -> dict[str, Any]:
+    def metadata(self) -> MetadataDict:
         """Return metadata dictionary. Give the priority to the local copy (better for the developers)."""
         return self._app.metadata
 
-    def _get_from_metadata(self, what: str) -> str:
-        """Get information from metadata."""
-        try:
-            return f"{self._app.metadata[what]}"
-        except KeyError:
-            return f'Field "{what}" is not present in app metadata.'
-
     @property
     def authors(self) -> str:
-        return self._get_from_metadata("authors")
+        return self._app.metadata.get("authors") or "No authors provided"
 
     @property
     def description(self) -> str:
-        return self._get_from_metadata("description")
+        return self._app.metadata.get("description") or "No description provided"
 
     @property
     def title(self) -> str:
-        return self._get_from_metadata("title")
+        return self._app.metadata.get("title") or "No title provided"
 
     @property
-    def url(self) -> str:
-        """Provide explicit link to Git repository."""
-        return self._get_from_metadata("external_url")
+    def url(self) -> str | None:
+        return self._app.metadata.get("external_url")
 
     @property
-    def citations(self) -> str:
-        return self._get_from_metadata("citations")
+    def citations(self) -> list[_CitationType]:
+        return self._app.metadata.get("citations") or []
 
     @property
     def more(self) -> str:
@@ -894,5 +997,5 @@ class AiidaLabApp(traitlets.HasTraits):
         if not self.is_installed():
             raise AppNotInstalledException("The app is not installed")
         if not self.path:
-            raise AppNotInstalledException("Invalid app path '{self.path}'")
+            raise AppNotInstalledException(f"Invalid app path '{self.path}'")
         return Repo(self.path)
