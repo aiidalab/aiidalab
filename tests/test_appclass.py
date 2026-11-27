@@ -1,12 +1,8 @@
 import io
-import subprocess
 import sys
-import threading
 from copy import deepcopy
-from dataclasses import dataclass
 from pathlib import Path
 from subprocess import CalledProcessError
-from time import sleep
 from typing import ClassVar
 
 import pytest
@@ -14,21 +10,7 @@ import traitlets
 from inline_snapshot import HasRepr, snapshot
 from packaging.requirements import Requirement
 
-from aiidalab.app import AiidaLabApp, AiidaLabAppWatch, AppVersion
-
-
-def _run_python_process(python_bin, output, returncode=0):
-    return subprocess.Popen(
-        [
-            python_bin,
-            "-c",
-            "import sys; print(sys.argv[1]); sys.exit(int(sys.argv[2]))",
-            output,
-            str(returncode),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
+from aiidalab.app import AiidaLabApp, AppVersion
 
 
 def test_init_refresh(generate_app):
@@ -299,54 +281,14 @@ def test_app_is_not_registered(generate_app, monkeypatch, tmp_path):
     assert len(app.available_versions) == 0
 
 
+def test_watch_deprecation(generate_app):
+    with pytest.warns(DeprecationWarning):
+        generate_app(watch=False)
+
+
 def test_empty_app_citations(generate_app):
     app = generate_app()
     assert app.citations == []
-
-
-def test_app_watch(tmp_path):
-    """Test the aiidalab app watch responsive to the app path changes."""
-
-    @dataclass
-    class DummyApp:
-        path: Path
-        x: int = 0
-
-        def refresh_async(self):
-            self.x += 1
-
-    app = DummyApp(path=Path(tmp_path))
-    app_watch = AiidaLabAppWatch(app)
-    app_watch.start()
-
-    # The observer is start in a thread so need to wait until it is alive
-    while app_watch._observer is None or not app_watch._observer.is_alive():
-        sleep(0.1)
-
-    # Trigger action by file events
-    # touch a file will trigger action 4 times: create and close file and two modifies of folder
-    testfile = tmp_path / "test0"
-    testfile.touch()
-
-    # check the threating is working
-    assert threading.active_count() > 1
-
-    app_watch.stop()
-    app_watch.join(timeout=5.0)
-
-    # check the threating is stopped and joined
-    assert threading.active_count() == 1
-
-    assert app_watch.is_alive() is False
-    assert app_watch._observer.is_alive() is False
-    assert app.x == 4
-
-    # The stop of watch monitor thread will trigger stop of observer's thread.
-    # After the observer is stopped, file system events should no longer trigger `refresh_async`
-    testfile = tmp_path / "test1"
-    testfile.touch()
-
-    assert app.x == 4
 
 
 def test_app_version_compatibility(generate_app):
