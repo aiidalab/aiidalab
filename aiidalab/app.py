@@ -5,7 +5,6 @@ from __future__ import annotations
 import configparser
 import io
 import logging
-import os
 import shutil
 import sys
 import tarfile
