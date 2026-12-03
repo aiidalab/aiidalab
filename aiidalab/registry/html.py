@@ -35,7 +35,7 @@ def build_html(
         loader=ChoiceLoader(loaders),
         autoescape=select_autoescape(["html", "xml"]),
     )
-    env.filters["sort_semantic"] = sort_semantic
+    env.filters["sort_semantic"] = sort_semantic  # ty: ignore[invalid-assignment]
 
     app_page_template = env.get_template("app_page.html")
     main_index_template = env.get_template("index.html")

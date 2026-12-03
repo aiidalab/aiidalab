@@ -1,7 +1,7 @@
 ---
 ci:
     autoupdate_schedule: quarterly
-    skip: [mypy]
+    skip: [ty]
 
 repos:
     - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -30,18 +30,8 @@ repos:
       hooks:
           - id: check-github-workflows
 
-    - repo: local
+    - repo: https://github.com/astral-sh/ty-pre-commit
+      rev: v1.1.0
       hooks:
-          - id: mypy
-            name: mypy
-            entry: mypy
-            args: [--pretty, --config-file=pyproject.toml, aiidalab/]
-            language: system
-            types: [python]
-            require_serial: true
-            pass_filenames: false
-            exclude: >-
-                (?x)^(
-                  docs/.*|
-                  tests/.*|
-                )$
+          - id: ty
+            args: [--extra, dev, --extra, registry]
